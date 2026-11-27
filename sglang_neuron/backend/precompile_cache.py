@@ -67,7 +67,7 @@ _IGNORED_SERVER_ARGS = frozenset({
 # a traced frame's own source stays guarded by dynamo either way.
 _HOST_ONLY_SOURCES = ("disaggregation/",)
 _HOST_ONLY_PATCHES = ("nixl_", "dcp_page_transfer", "kv_cp_scatter", "pp_decode_stage_transfer", "prefill_yield",
-                      "decode_radix_mtp", "hicache_dcp_mha")
+                      "decode_radix_mtp", "hicache_dcp_mha", "scheduler_metrics_rank0")
 # environment switches of the same kind: the scheduler's choices and what a launch records (SGLANG_NEURON_PROFILE_*)
 _IGNORED_ENV_PREFIXES = ("SGLANG_NEURON_PROFILE_", "SGLANG_NEURON_PREFILL_YIELD", "SGLANG_NEURON_HOST_TRACE")
 
