@@ -105,9 +105,10 @@ server with the FP8 cache, the same KV scale profile and the same `SGLANG_NEURON
 - prefill: TP64 `--dcp-size 8`, `--disaggregation-mode prefill`, `--chunked-prefill-size 2048`,
   `--max-total-tokens 262144`, `--enable-hierarchical-cache --hicache-size 16` (HiCache L2 over the DCP pool, about
   6.7M host tokens), `SGLANG_NEURON_HY3_PD_MTP_KV=1` (it holds the MTP layer and writes its KV, so both pools hold the
-  same layers; no `--speculative-algorithm`), `SGLANG_NEURON_PREFILL_YIELD=8192` (a turn of at most 8192
-  uncached tokens goes ahead of a long cold prompt's next chunk: one chunk between two of its chunks, a longer one to
-  its end with the long prompt suspended). Under the sparse decode it keeps the summaries of the pages each chunk
+  same layers; no `--speculative-algorithm`), and the prefill yield, on by default on a PD prefill at 8192 tokens
+  (`SGLANG_NEURON_PREFILL_YIELD`, 0 turns it off): a turn of at most 8192 uncached tokens goes ahead of a long cold
+  prompt's next chunk, one chunk between two of its chunks, a longer one to its end with the long prompt suspended.
+  Under the sparse decode it keeps the summaries of the pages each chunk
   writes, and the transfer and HiCache move them with their pages (`memory_pool.PAGE_SIDE_BUFFERS`).
 - decode: TP64 `--dcp-size 8` `NEURON_MTP`, `--disaggregation-mode decode`, `--cuda-graph-bs-decode 4 8 12 16`,
   `--max-running-requests 16`, `--max-total-tokens 262144`.

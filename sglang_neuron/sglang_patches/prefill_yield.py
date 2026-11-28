@@ -20,8 +20,9 @@ and the waiting queue narrowed to that request. The chunked request was checkpoi
   is suspended, the short one prefills chunk by chunk to its end, and the pass after its last chunk resumes the long
   one. No yield happens while one is suspended, so requests never nest deeper than one.
 
-A pass yields only with room in the KV pool for the short request and a chunk beside it. Off (0) by default; a PD
-decode server or a pipelined one never yields.
+A pass yields only with room in the KV pool for the short request and a chunk beside it. On a PD prefill server the
+limit defaults to 8192 tokens (``PD_PREFILL_DEFAULT``); an aggregated server yields only when the variable is set, and
+0 turns it off everywhere. A PD decode server or a pipelined one never yields.
 
 On a PD prefill server ``process_prefill_chunk`` (wrapped) runs after every pass and, while a request is chunked,
 checkpoints it and sends its last chunk's KV to its decode. After a pass that yielded, the chunked request ran no chunk:
@@ -48,9 +49,17 @@ _TARGETS_MD5 = {(_SCHEDULER, "Scheduler._get_new_batch_prefill_raw"): "54e259e00
 _SCAN = 16
 
 
-def limit() -> int:
-    """The largest uncached prompt a pass gives a chunked request's turn to; 0 (unset) is off."""
-    raw = os.environ.get(ENV, "0").strip()
+# the default on a PD prefill server (measured best under AgentX: TTFT p90 12.18 -> 5.15 s at c=16, throughput flat);
+# an aggregated server yields only when the variable is set (there a yield raises the decode's P90 ITL)
+PD_PREFILL_DEFAULT = 8192
+
+
+def limit(mode: str = "prefill") -> int:
+    """The largest uncached prompt a pass gives a chunked request's turn to on a server of disaggregation ``mode``;
+    0 is off. Unset: PD_PREFILL_DEFAULT on a PD prefill, off otherwise."""
+    raw = os.environ.get(ENV, "").strip()
+    if not raw:
+        return PD_PREFILL_DEFAULT if mode == "prefill" else 0
     if not raw.isdigit():
         raise ValueError(f"{ENV}={raw!r}: a token count (0 for off)")
     return int(raw)
@@ -130,11 +139,11 @@ def _get_new_batch_prefill_raw(original_fn, self, prefill_delayer_single_pass, r
             self.process_pending_chunked_abort()
         return original_fn(self, prefill_delayer_single_pass, running_batch)
     chunked = self.chunked_req
-    tokens = limit()
+    mode = getattr(self.disaggregation_mode, "value", self.disaggregation_mode)
+    tokens = limit(str(mode))
     chunk = int(self.chunked_prefill_size or 0)
     yielded_last = getattr(self, "_neuron_prefill_yielded", False)
     self._neuron_prefill_yielded = False
-    mode = getattr(self.disaggregation_mode, "value", self.disaggregation_mode)
     if (chunked is None or suspended is not None or tokens <= 0 or chunk <= 0 or yielded_last or not self.waiting_queue
             or str(mode) not in ("null", "prefill") or _pipelined()):
         return original_fn(self, prefill_delayer_single_pass, running_batch)
@@ -215,8 +224,9 @@ def _abort_request(original_fn, self, recv_req):
 def register(registry, around) -> None:
     from sglang_neuron.sglang_patches import source_guard
 
-    if limit() <= 0:
+    if os.environ.get(ENV, "").strip() == "0":  # off everywhere; unset still yields on a PD prefill
         return
+    limit()  # a malformed value fails the launch
     source_guard.check_targets(_TARGETS_MD5, __name__)
     registry.register(f"{_SCHEDULER}.Scheduler._get_new_batch_prefill_raw", _get_new_batch_prefill_raw, around)
     registry.register(f"{_PREFILL}.SchedulerDisaggregationPrefillMixin.process_prefill_chunk", _process_prefill_chunk,
