@@ -13,8 +13,8 @@ all_gather takes SBUF tensors directly (2D, one free dimension, gathered on dim 
   batch rows, which are the only ones it reads;
 * the output's all_to_all (NKI has no SBUF all_to_all) becomes an SBUF all_reduce of every head's scaled partial,
   from which each rank keeps its own head with a one-hot of its DCP rank (``CTX["onehot"]``, [1, CP] fp32, a kernel
-  input set by the caller during the trace). Only without LNC batch sharding (both cores hold every row): a
-  batch-sharded bucket keeps nkilib's merge, whose one collective per rank runs through shared HBM.
+  input set by the caller during the trace). Under LNC batch sharding (each core holds its own rows) the two cores
+  first swap halves (``sendrecv``), so both cores of a rank send the same data to every collective.
 
 install() swaps nkilib's two CP collective functions before the decode trace; any shape nkilib's own path would take differently
 (q_heads > 1) goes to the original."""
@@ -57,12 +57,8 @@ def _cp_output_sbuf(attn_sb, softmax_max, softmax_sum, CP, B, q_heads, d_head, S
     BQS = B * H * S_tkg
     BQS_local = atp.s_active_bqh if atp is not None else BQS
     if BQS_local < BQS:
-        # LNC batch sharding (a decode bucket of 8 rows or more): each core holds only its own rows, and an SBUF
-        # collective is each core's own, so the cores of one rank would meet other ranks' cores in an order nothing
-        # fixes; under load (a PD decode's KV transfers landing) a core reduced another core's rows and corrupted
-        # them. nkilib's merge runs one collective per rank through shared HBM.
-        return _orig["output"](attn_sb, softmax_max, softmax_sum, CP, B, q_heads, d_head, S_tkg, replica_group, sbm,
-                               max_negated=max_negated, atp=atp, TC=TC, collective_mode=collective_mode)
+        return _cp_output_sbuf_sharded(attn_sb, softmax_max, softmax_sum, CP, B, H, d_head, S_tkg, BQS, BQS_local,
+                                       dtype, replica_group, sbm, max_negated, atp, TC, onehot)
     B_local = BQS_local // (H * S_tkg)
     pid = atp.bs_prg_id if atp is not None else 0
     sharded = False
@@ -99,6 +95,105 @@ def _cp_output_sbuf(attn_sb, softmax_max, softmax_sum, CP, B, q_heads, d_head, S
     nisa.sendrecv(src=send, dst=recv, send_to_rank=other, recv_from_rank=other, pipe_id=0)
     nisa.tensor_copy(dst=out[:, pid * w:(pid + 1) * w], src=mine)
     nisa.tensor_copy(dst=out[:, other * w:(other + 1) * w], src=recv)
+    return out
+
+
+def _cp_output_sbuf_sharded(attn_sb, softmax_max, softmax_sum, CP, B, H, d_head, S_tkg, BQS, BQS_local, dtype,
+                            replica_group, sbm, max_negated, atp, TC, onehot):
+    """The output merge under LNC batch sharding (decode buckets of 8 rows or more), where each core holds only its
+    own rows. An SBUF collective is each core's own, and nothing fixes which core of another rank it meets, so before
+    every collective the two cores swap halves (``sendrecv``) and hold the same data: whichever cores meet, the
+    result is the same. A collective of each core's own rows instead reduced another core's rows under load (a PD
+    decode's KV transfers landing) and corrupted rows 4-7. Returns [d, B * S] with every row, like the unsharded
+    path."""
+    from nkilib.core.utils.kernel_helpers import div_ceil
+    from nkilib.experimental.transformer import attention_block_tkg_sharding as sh
+
+    pid = atp.bs_prg_id
+    other = 1 - pid
+    s_tile, _ = softmax_max.shape
+    n = div_ceil(BQS_local, TC.p_max)  # this core's stat tiles (nkilib fills only those)
+    n_full = 2 * n
+
+    # 1. the stats of every row on both cores, in nkilib's full tile order (core 0's tiles, then core 1's): max tiles
+    #    [0, n_full), sum tiles [n_full, 2 n_full)
+    mine = sbm.alloc_stack((s_tile, 2 * n), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_copy(mine[:, :n], softmax_max[:, :n])
+    nisa.tensor_copy(mine[:, n:], softmax_sum[:, :n])
+    theirs = sbm.alloc_stack((s_tile, 2 * n), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.sendrecv(src=mine, dst=theirs, send_to_rank=other, recv_from_rank=other, pipe_id=0)
+    local = sbm.alloc_stack((s_tile, 2 * n_full), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_copy(local[:, pid * n:pid * n + n], mine[:, :n])
+    nisa.tensor_copy(local[:, other * n:other * n + n], theirs[:, :n])
+    nisa.tensor_copy(local[:, n_full + pid * n:n_full + pid * n + n], mine[:, n:])
+    nisa.tensor_copy(local[:, n_full + other * n:n_full + other * n + n], theirs[:, n:])
+
+    # 2. every rank's stats of every row (both cores of a rank send the same); from them, the global max and sum of
+    #    this core's own rows and this rank's scale of them
+    w = 2 * n_full
+    allst = sbm.alloc_stack((s_tile, CP * w), dtype=nl.float32, buffer=nl.sbuf)
+    ncc.all_gather(dsts=[allst], srcs=[local], replica_group=replica_group, collective_dim=1)
+    shape = (s_tile, n)
+    mx = pid * n  # this core's max tiles in every rank's stats; its sum tiles are n_full further
+    reduce_max = nl.minimum if max_negated else nl.maximum
+    gmax = sbm.alloc_stack(shape, dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_copy(gmax, allst[:, mx:mx + n])
+    for r in nl.static_range(1, CP):
+        nisa.tensor_tensor(dst=gmax, data1=gmax, data2=allst[:, r * w + mx:r * w + mx + n], op=reduce_max)
+    local_corr = sbm.alloc_stack(shape, dtype=nl.float32, buffer=nl.sbuf)
+    if max_negated:
+        nisa.tensor_tensor(dst=local_corr, data1=gmax, data2=mine[:, :n], op=nl.subtract)
+    else:
+        nisa.tensor_tensor(dst=local_corr, data1=mine[:, :n], data2=gmax, op=nl.subtract)
+    nisa.activation(dst=local_corr, op=nl.exp, data=local_corr, scale=1.0)
+    gsum = sbm.alloc_stack(shape, dtype=nl.float32, buffer=nl.sbuf)
+    nisa.memset(gsum, value=0.0)
+    for r in nl.static_range(CP):
+        corr = sbm.alloc_stack(shape, dtype=nl.float32, buffer=nl.sbuf)
+        if max_negated:
+            nisa.tensor_tensor(dst=corr, data1=gmax, data2=allst[:, r * w + mx:r * w + mx + n], op=nl.subtract)
+        else:
+            nisa.tensor_tensor(dst=corr, data1=allst[:, r * w + mx:r * w + mx + n], data2=gmax, op=nl.subtract)
+        nisa.activation(dst=corr, op=nl.exp, data=corr, scale=1.0)
+        sm = r * w + n_full + mx
+        nisa.tensor_tensor(dst=corr, data1=corr, data2=allst[:, sm:sm + n], op=nl.multiply)
+        nisa.tensor_tensor(dst=gsum, data1=gsum, data2=corr, op=nl.add)
+    recip = sbm.alloc_stack(shape, dtype=nl.float32, buffer=nl.sbuf)
+    nisa.reciprocal(recip, gsum)
+    scale_tiles = sbm.alloc_stack(shape, dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_tensor(dst=scale_tiles, data1=local_corr, data2=recip, op=nl.multiply)
+
+    # 3. this core scales its own rows (bf16-rounded as nkilib's), and the cores swap them: both hold every scaled row
+    batp = sh._BroadcastParams.from_bqs(BQS_local, TC.p_max) if BQS_local != atp.s_active_bqh else atp
+    scale = sbm.alloc_stack((d_head, BQS_local), dtype=nl.float32, buffer=nl.sbuf)
+    sh._s_active_bqh_tile_transpose_broadcast(scale_tiles, scale, batp, TC)
+    scaled_bf = sbm.alloc_stack((d_head, BQS_local), dtype=dtype, buffer=nl.sbuf)
+    nisa.tensor_tensor(dst=scaled_bf, data1=attn_sb[:, pid * BQS_local:pid * BQS_local + BQS_local], data2=scale,
+                       op=nl.multiply)
+    own = sbm.alloc_stack((d_head, BQS_local), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=own, src=scaled_bf)
+    got = sbm.alloc_stack((d_head, BQS_local), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.sendrecv(src=own, dst=got, send_to_rank=other, recv_from_rank=other, pipe_id=1)
+    scaled = sbm.alloc_stack((d_head, BQS), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=scaled[:, pid * BQS_local:pid * BQS_local + BQS_local], src=own)
+    nisa.tensor_copy(dst=scaled[:, other * BQS_local:other * BQS_local + BQS_local], src=got)
+
+    # 4. every head's sum over the ranks (the same on both cores), and this rank's head with the one-hot
+    red = sbm.alloc_stack((d_head, BQS), dtype=nl.float32, buffer=nl.sbuf)
+    ncc.all_reduce(dsts=[red], srcs=[scaled], replica_group=replica_group, op=nl.add)
+    oh = sbm.alloc_stack((d_head, H), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=oh, src=onehot.ap(pattern=[[0, d_head], [1, H]], offset=0))
+    head = sbm.alloc_stack((d_head, B * S_tkg), dtype=nl.float32, buffer=nl.sbuf)
+    tmp = sbm.alloc_stack((d_head, B * S_tkg), dtype=nl.float32, buffer=nl.sbuf)
+    red4 = red.reshape((d_head, B, H, S_tkg))
+    nisa.tensor_scalar(dst=head.reshape((d_head, B, S_tkg)), data=red4[:, :, 0, :], op0=nl.multiply,
+                       operand0=oh[:, 0:1])
+    for h in nl.static_range(1, H):
+        nisa.tensor_scalar(dst=tmp.reshape((d_head, B, S_tkg)), data=red4[:, :, h, :], op0=nl.multiply,
+                           operand0=oh[:, h:h + 1])
+        nisa.tensor_tensor(dst=head, data1=head, data2=tmp, op=nl.add)
+    out = sbm.alloc_stack((d_head, B * S_tkg), dtype=dtype, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=out, src=head)
     return out
 
 
