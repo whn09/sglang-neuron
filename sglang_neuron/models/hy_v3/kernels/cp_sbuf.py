@@ -60,8 +60,7 @@ def _cp_output_sbuf(attn_sb, softmax_max, softmax_sum, CP, B, q_heads, d_head, S
         return _cp_output_sbuf_sharded(attn_sb, softmax_max, softmax_sum, CP, B, H, d_head, S_tkg, BQS, BQS_local,
                                        dtype, replica_group, sbm, max_negated, atp, TC, onehot)
     B_local = BQS_local // (H * S_tkg)
-    pid = atp.bs_prg_id if atp is not None else 0
-    sharded = False
+    pid = 0
 
     # steps 1-3 of nkilib's merge (stats gather, correction, scale), the scaled rows kept in SBUF
     scaled = _scaled_rows_sbuf(attn_sb, softmax_max, softmax_sum, CP, B, H, d_head, S_tkg, BQS, BQS_local, dtype,
@@ -84,17 +83,7 @@ def _cp_output_sbuf(attn_sb, softmax_max, softmax_sum, CP, B, q_heads, d_head, S
         nisa.tensor_tensor(dst=mine, data1=mine, data2=tmp, op=nl.add)
 
     out = sbm.alloc_stack((d_head, B * S_tkg), dtype=dtype, buffer=nl.sbuf)
-    w = B_local * S_tkg
-    if not sharded:
-        nisa.tensor_copy(dst=out, src=mine)
-        return out
-    other = 1 - pid
-    send = sbm.alloc_stack((d_head, w), dtype=nl.float32, buffer=nl.sbuf)
-    recv = sbm.alloc_stack((d_head, w), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.tensor_copy(dst=send, src=mine)
-    nisa.sendrecv(src=send, dst=recv, send_to_rank=other, recv_from_rank=other, pipe_id=0)
-    nisa.tensor_copy(dst=out[:, pid * w:(pid + 1) * w], src=mine)
-    nisa.tensor_copy(dst=out[:, other * w:(other + 1) * w], src=recv)
+    nisa.tensor_copy(dst=out, src=mine)
     return out
 
 
@@ -113,28 +102,22 @@ def _cp_output_sbuf_sharded(attn_sb, softmax_max, softmax_sum, CP, B, H, d_head,
     other = 1 - pid
     s_tile, _ = softmax_max.shape
     n = div_ceil(BQS_local, TC.p_max)  # this core's stat tiles (nkilib fills only those)
-    n_full = 2 * n
+    w = 4 * n  # one rank's stats: core 0's (max tiles, sum tiles), then core 1's
 
-    # 1. the stats of every row on both cores, in nkilib's full tile order (core 0's tiles, then core 1's): max tiles
-    #    [0, n_full), sum tiles [n_full, 2 n_full)
-    mine = sbm.alloc_stack((s_tile, 2 * n), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.tensor_copy(mine[:, :n], softmax_max[:, :n])
-    nisa.tensor_copy(mine[:, n:], softmax_sum[:, :n])
-    theirs = sbm.alloc_stack((s_tile, 2 * n), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.sendrecv(src=mine, dst=theirs, send_to_rank=other, recv_from_rank=other, pipe_id=0)
-    local = sbm.alloc_stack((s_tile, 2 * n_full), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.tensor_copy(local[:, pid * n:pid * n + n], mine[:, :n])
-    nisa.tensor_copy(local[:, other * n:other * n + n], theirs[:, :n])
-    nisa.tensor_copy(local[:, n_full + pid * n:n_full + pid * n + n], mine[:, n:])
-    nisa.tensor_copy(local[:, n_full + other * n:n_full + other * n + n], theirs[:, n:])
+    # 1. both cores' stats, the other core's received in place
+    local = sbm.alloc_stack((s_tile, w), dtype=nl.float32, buffer=nl.sbuf)
+    mine = local[:, pid * 2 * n:pid * 2 * n + 2 * n]
+    nisa.tensor_copy(local[:, pid * 2 * n:pid * 2 * n + n], softmax_max[:, :n])
+    nisa.tensor_copy(local[:, pid * 2 * n + n:pid * 2 * n + 2 * n], softmax_sum[:, :n])
+    nisa.sendrecv(src=mine, dst=local[:, other * 2 * n:other * 2 * n + 2 * n], send_to_rank=other,
+                  recv_from_rank=other, pipe_id=0, dma_engine=nisa.dma_engine.gpsimd_dma)
 
     # 2. every rank's stats of every row (both cores of a rank send the same); from them, the global max and sum of
     #    this core's own rows and this rank's scale of them
-    w = 2 * n_full
     allst = sbm.alloc_stack((s_tile, CP * w), dtype=nl.float32, buffer=nl.sbuf)
     ncc.all_gather(dsts=[allst], srcs=[local], replica_group=replica_group, collective_dim=1)
     shape = (s_tile, n)
-    mx = pid * n  # this core's max tiles in every rank's stats; its sum tiles are n_full further
+    mx = pid * 2 * n  # this core's max tiles in a rank's stats; its sum tiles follow
     reduce_max = nl.minimum if max_negated else nl.maximum
     gmax = sbm.alloc_stack(shape, dtype=nl.float32, buffer=nl.sbuf)
     nisa.tensor_copy(gmax, allst[:, mx:mx + n])
@@ -142,9 +125,9 @@ def _cp_output_sbuf_sharded(attn_sb, softmax_max, softmax_sum, CP, B, H, d_head,
         nisa.tensor_tensor(dst=gmax, data1=gmax, data2=allst[:, r * w + mx:r * w + mx + n], op=reduce_max)
     local_corr = sbm.alloc_stack(shape, dtype=nl.float32, buffer=nl.sbuf)
     if max_negated:
-        nisa.tensor_tensor(dst=local_corr, data1=gmax, data2=mine[:, :n], op=nl.subtract)
+        nisa.tensor_tensor(dst=local_corr, data1=gmax, data2=local[:, mx:mx + n], op=nl.subtract)
     else:
-        nisa.tensor_tensor(dst=local_corr, data1=mine[:, :n], data2=gmax, op=nl.subtract)
+        nisa.tensor_tensor(dst=local_corr, data1=local[:, mx:mx + n], data2=gmax, op=nl.subtract)
     nisa.activation(dst=local_corr, op=nl.exp, data=local_corr, scale=1.0)
     gsum = sbm.alloc_stack(shape, dtype=nl.float32, buffer=nl.sbuf)
     nisa.memset(gsum, value=0.0)
@@ -155,7 +138,7 @@ def _cp_output_sbuf_sharded(attn_sb, softmax_max, softmax_sum, CP, B, H, d_head,
         else:
             nisa.tensor_tensor(dst=corr, data1=allst[:, r * w + mx:r * w + mx + n], data2=gmax, op=nl.subtract)
         nisa.activation(dst=corr, op=nl.exp, data=corr, scale=1.0)
-        sm = r * w + n_full + mx
+        sm = r * w + mx + n
         nisa.tensor_tensor(dst=corr, data1=corr, data2=allst[:, sm:sm + n], op=nl.multiply)
         nisa.tensor_tensor(dst=gsum, data1=gsum, data2=corr, op=nl.add)
     recip = sbm.alloc_stack(shape, dtype=nl.float32, buffer=nl.sbuf)
@@ -163,23 +146,23 @@ def _cp_output_sbuf_sharded(attn_sb, softmax_max, softmax_sum, CP, B, H, d_head,
     scale_tiles = sbm.alloc_stack(shape, dtype=nl.float32, buffer=nl.sbuf)
     nisa.tensor_tensor(dst=scale_tiles, data1=local_corr, data2=recip, op=nl.multiply)
 
-    # 3. this core scales its own rows (bf16-rounded as nkilib's), and the cores swap them: both hold every scaled row
+    # 3. this core scales its own rows (bf16-rounded as nkilib's) into its half of the full tensor, and the cores swap
+    #    halves in place: both hold every scaled row
     batp = sh._BroadcastParams.from_bqs(BQS_local, TC.p_max) if BQS_local != atp.s_active_bqh else atp
     scale = sbm.alloc_stack((d_head, BQS_local), dtype=nl.float32, buffer=nl.sbuf)
     sh._s_active_bqh_tile_transpose_broadcast(scale_tiles, scale, batp, TC)
-    scaled_bf = sbm.alloc_stack((d_head, BQS_local), dtype=dtype, buffer=nl.sbuf)
-    nisa.tensor_tensor(dst=scaled_bf, data1=attn_sb[:, pid * BQS_local:pid * BQS_local + BQS_local], data2=scale,
+    scaled = sbm.alloc_stack((d_head, BQS), dtype=dtype, buffer=nl.sbuf)
+    own = scaled[:, pid * BQS_local:pid * BQS_local + BQS_local]
+    nisa.tensor_tensor(dst=own, data1=attn_sb[:, pid * BQS_local:pid * BQS_local + BQS_local], data2=scale,
                        op=nl.multiply)
-    own = sbm.alloc_stack((d_head, BQS_local), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.tensor_copy(dst=own, src=scaled_bf)
-    got = sbm.alloc_stack((d_head, BQS_local), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.sendrecv(src=own, dst=got, send_to_rank=other, recv_from_rank=other, pipe_id=1)
-    scaled = sbm.alloc_stack((d_head, BQS), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.tensor_copy(dst=scaled[:, pid * BQS_local:pid * BQS_local + BQS_local], src=own)
-    nisa.tensor_copy(dst=scaled[:, other * BQS_local:other * BQS_local + BQS_local], src=got)
+    nisa.sendrecv(src=own, dst=scaled[:, other * BQS_local:other * BQS_local + BQS_local], send_to_rank=other,
+                  recv_from_rank=other, pipe_id=1, dma_engine=nisa.dma_engine.gpsimd_dma)
 
-    # 4. every head's sum over the ranks (the same on both cores), and this rank's head with the one-hot
-    red = sbm.alloc_stack((d_head, BQS), dtype=nl.float32, buffer=nl.sbuf)
+    # (both swaps on GPSIMD's own DMA, the low-latency LNC=2 SBUF swap: at most 512 bytes a partition of 16-bit data,
+    # BQS_local x 2 bytes here, 512 at a 16-row bucket)
+    # 4. every head's sum over the ranks (the same on both cores) in the partials' dtype: twice the rows of an unsharded
+    #    merge in the bytes of its fp32 one. Then this rank's head with the one-hot, in fp32
+    red = sbm.alloc_stack((d_head, BQS), dtype=dtype, buffer=nl.sbuf)
     ncc.all_reduce(dsts=[red], srcs=[scaled], replica_group=replica_group, op=nl.add)
     oh = sbm.alloc_stack((d_head, H), dtype=nl.float32, buffer=nl.sbuf)
     nisa.dma_copy(dst=oh, src=onehot.ap(pattern=[[0, d_head], [1, H]], offset=0))
@@ -195,7 +178,6 @@ def _cp_output_sbuf_sharded(attn_sb, softmax_max, softmax_sum, CP, B, H, d_head,
     out = sbm.alloc_stack((d_head, B * S_tkg), dtype=dtype, buffer=nl.sbuf)
     nisa.tensor_copy(dst=out, src=head)
     return out
-
 
 def _scaled_rows_sbuf(attn_sb, softmax_max, softmax_sum, CP, B, H, d_head, S_tkg, BQS, BQS_local, dtype,
                       replica_group, sbm, max_negated, atp, TC, B_local, pid):
